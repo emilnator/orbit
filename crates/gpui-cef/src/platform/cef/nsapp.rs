@@ -66,6 +66,27 @@ extern "C-unwind" fn send_event(this: *mut AnyObject, sel: Sel, event: *mut AnyO
     HANDLING_SEND_EVENT.with(|flag| flag.set(previous));
 }
 
+/// `accessibilityRole` as `NSApplication` inherits it.
+static mut ORIGINAL_ACCESSIBILITY_ROLE: Option<
+    unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+> = None;
+
+/// CEF only creates the platform accessibility tree after its client asks for
+/// it. As in other Chromium browsers, an application `AXRole` read is the
+/// signal that an assistive client is present; reading the role then answers
+/// through the original implementation unchanged.
+extern "C-unwind" fn accessibility_role(this: *mut AnyObject, sel: Sel) -> *mut AnyObject {
+    super::accessibility::enable();
+    unsafe {
+        #[allow(static_mut_refs)]
+        if let Some(original) = ORIGINAL_ACCESSIBILITY_ROLE {
+            original(this, sel)
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// `terminate:` as `NSApplication` has it.
 static mut ORIGINAL_TERMINATE: Option<
     unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
@@ -174,6 +195,30 @@ pub(crate) fn adopt_cef_app_protocol() -> Result<(), &'static str> {
         .as_bool()
         {
             return Err("failed to add -setHandlingSendEvent:");
+        }
+
+        // NSApplication inherits accessibilityRole, so override it on
+        // GPUIApplication and keep the inherited implementation as the fallback.
+        let accessibility_sel = sel(c"accessibilityRole")?;
+        let accessibility_method = class_getInstanceMethod(class, accessibility_sel);
+        if accessibility_method.is_null() {
+            return Err("-accessibilityRole not found on GPUIApplication");
+        }
+        ORIGINAL_ACCESSIBILITY_ROLE = method_getImplementation(accessibility_method).map(|imp| {
+            std::mem::transmute::<
+                unsafe extern "C-unwind" fn(),
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+            >(imp)
+        });
+        if !class_addMethod(
+            class,
+            accessibility_sel,
+            as_imp(accessibility_role as *const c_void),
+            c"@@:".as_ptr(),
+        )
+        .as_bool()
+        {
+            return Err("failed to add -accessibilityRole");
         }
 
         // NSApplication already implements sendEvent:, so wrap it instead.
