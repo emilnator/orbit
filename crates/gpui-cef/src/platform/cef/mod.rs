@@ -12,6 +12,7 @@
 //! 4. CEF's message loop is driven by a `CFRunLoopTimer` installed on the main
 //!    run loop; see [`pump`] for why it cannot live on gpui's executor.
 
+mod accessibility;
 mod copy;
 pub mod devtools_pipe;
 pub(crate) mod float;

@@ -913,12 +913,16 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             LIVE_BROWSERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(browser) = browser {
+                super::accessibility::browser_created(browser);
                 super::popup_created(&self.shared, browser);
             }
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
             LIVE_BROWSERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(browser) = browser {
+                super::accessibility::browser_closed(browser);
+            }
             super::pump::schedule(0.);
         }
 
