@@ -538,6 +538,10 @@ class Order(unittest.TestCase):
         # Closing the last window needs a window that works, so it goes
         # before a dialog that may still be up.
         self.before("last-window", "print")
+        # The private window stays in front, and a tab opened with no click
+        # (`tab_in_front`) would land in it, where nothing is saved.
+        for check_id in ("renderer-crash", "float-video-own-handler"):
+            self.before(check_id, "private-window")
 
     def test_none_of_the_new_checks_is_expected_to_fail(self):
         new = self.ids[self.ids.index("url-handler") :]
