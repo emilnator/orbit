@@ -767,7 +767,10 @@ impl NativeView {
     }
 
     /// Whether the page has the keyboard: AppKit's first responder is the
-    /// page's view or one inside it, which is where Chromium takes keys.
+    /// page's view or one inside it, which is where Chromium takes keys. One
+    /// that takes no keys, as CEF's wrapper around Chromium's view is, does
+    /// not count: keys sent there reach nobody, so they are for gpui to pass
+    /// on.
     pub(crate) fn has_keyboard(&self) -> bool {
         let view = self.page();
         // SAFETY: as above. The first responder is asked what it is before
@@ -788,11 +791,15 @@ impl NativeView {
                 return false;
             }
             let inside: Bool = msg_send![responder, isDescendantOf: self.page];
-            inside.as_bool()
+            let takes_keys: Bool = msg_send![responder, acceptsFirstResponder];
+            inside.as_bool() && takes_keys.as_bool()
         }
     }
 
-    /// Gives the keyboard to the page (`true`) or back to gpui's view.
+    /// Gives the keyboard to the page (`true`) or back to gpui's view. Only a
+    /// WebKit page can be given it this way: CEF's view is a plain wrapper,
+    /// which AppKit makes first responder without complaint and which then
+    /// drops every key (see `Shared::apply_native`).
     pub(crate) fn take_keyboard(&self, page: bool) {
         let view = self.page();
         // SAFETY: as above.
