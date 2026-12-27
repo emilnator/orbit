@@ -44,6 +44,7 @@ use core_foundation::{
     },
 };
 use gpui::{AnyWindowHandle, AppContext as _, AsyncApp, WeakEntity};
+use parking_lot::Mutex;
 
 use super::{
     native::{LooseView, NativeView},
@@ -92,6 +93,76 @@ const CATCH_UP_INTERVAL: f64 = 0.008;
 /// when the pump starts; the timer lives for the rest of the process.
 static TIMER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// What has been asked of the pump while it is inside a tick.
+///
+/// Until a timer's callback returns, CFRunLoop goes on giving the date it
+/// fired for as its next one. That date has passed, so no work asked for
+/// during a tick, from any thread, ever looks earlier than it. Work asked for
+/// then is kept here instead, and the timer is set for it as the tick ends.
+struct TickRequests {
+    ticking: bool,
+    /// The earliest time asked for since the tick began.
+    wanted: Option<f64>,
+}
+
+static TICK_REQUESTS: Mutex<TickRequests> = Mutex::new(TickRequests {
+    ticking: false,
+    wanted: None,
+});
+
+impl TickRequests {
+    /// Keeps `wanted` for the end of the tick. False outside a tick, when the
+    /// timer can be set right away.
+    fn keep(&mut self, wanted: f64) -> bool {
+        if self.ticking {
+            self.wanted = Some(self.wanted.map_or(wanted, |kept| kept.min(wanted)));
+        }
+        self.ticking
+    }
+
+    /// Ends the tick. Gives the date to set the timer to, or `None` to leave
+    /// it be. `next` is the timer's own date: still in the past, unless the
+    /// tick has set a new one.
+    fn finish(&mut self, now: f64, next: f64) -> Option<f64> {
+        self.ticking = false;
+        let wanted = self.wanted.take()?;
+        let regular = if next > now { next } else { now + INTERVAL };
+        (wanted < regular).then_some(wanted)
+    }
+}
+
+/// Marks a tick as under way, and sets the timer for what was asked for in
+/// the meantime once it ends, whichever way it does.
+struct Tick;
+
+impl Tick {
+    fn begin() -> Self {
+        let mut requests = TICK_REQUESTS.lock();
+        requests.ticking = true;
+        requests.wanted = None;
+        Self
+    }
+}
+
+impl Drop for Tick {
+    fn drop(&mut self) {
+        let timer = TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
+        let mut requests = TICK_REQUESTS.lock();
+        if timer.is_null() {
+            requests.ticking = false;
+            return;
+        }
+        // SAFETY: as in `schedule`. A date set from inside the callback is
+        // kept by CFRunLoop instead of adding the timer's own interval.
+        unsafe {
+            let now = CFAbsoluteTimeGetCurrent();
+            if let Some(date) = requests.finish(now, CFRunLoopTimerGetNextFireDate(timer)) {
+                CFRunLoopTimerSetNextFireDate(timer, date);
+            }
+        }
+    }
+}
+
 /// Gets rid of a closed page's native view on the next tick.
 pub(crate) fn dispose(view: NativeView) {
     DISPOSALS.with(|disposals| disposals.borrow_mut().push(Disposal::Wrapped(view)));
@@ -137,6 +208,12 @@ pub(crate) fn schedule(delay: f64) {
             note_work(now);
         }
         let wanted = now + delay;
+        // Held until the timer is set, so that a tick cannot begin in between
+        // and leave this comparing against the date it fired for.
+        let mut requests = TICK_REQUESTS.lock();
+        if requests.keep(wanted) {
+            return;
+        }
         // Only ever pull the tick earlier. CEF asks constantly, and pushing
         // the fire date out on every request postpones the tick indefinitely:
         // CEF then stops painting until it goes quiet.
@@ -376,6 +453,9 @@ extern "C" fn on_tick(_timer: core_foundation::runloop::CFRunLoopTimerRef, info:
     if quit_finished() {
         return;
     }
+
+    // Dropped last, after `slow_down_when_idle` has had its say.
+    let _tick = Tick::begin();
 
     // Driving CEF here, with gpui's App unborrowed, is the whole point. Calling
     // this while the App is borrowed lets gpui's paint re-enter from the run
@@ -628,5 +708,68 @@ fn tick_off_screen(view: &View) {
     }
     if catching_up {
         schedule(CATCH_UP_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: f64 = 100.;
+    /// What CFRunLoop says the next date is inside a callback.
+    const FIRED_FOR: f64 = NOW - 0.004;
+
+    fn ticking() -> TickRequests {
+        TickRequests {
+            ticking: true,
+            wanted: None,
+        }
+    }
+
+    #[test]
+    fn work_asked_for_during_a_tick_runs_right_after_it() {
+        let mut requests = ticking();
+        assert!(requests.keep(NOW - 0.001));
+        assert_eq!(requests.finish(NOW, FIRED_FOR), Some(NOW - 0.001));
+        assert!(!requests.ticking);
+    }
+
+    #[test]
+    fn the_earliest_of_several_requests_wins() {
+        let mut requests = ticking();
+        requests.keep(NOW + 0.010);
+        requests.keep(NOW + 0.002);
+        requests.keep(NOW + 0.008);
+        assert_eq!(requests.finish(NOW, FIRED_FOR), Some(NOW + 0.002));
+    }
+
+    #[test]
+    fn a_request_never_puts_the_regular_tick_off() {
+        let mut requests = ticking();
+        requests.keep(NOW + INTERVAL * 1.5);
+        assert_eq!(requests.finish(NOW, FIRED_FOR), None);
+    }
+
+    #[test]
+    fn a_request_comes_before_the_idle_tick() {
+        let mut requests = ticking();
+        requests.keep(NOW + INTERVAL * 1.5);
+        assert_eq!(
+            requests.finish(NOW, NOW + IDLE_INTERVAL),
+            Some(NOW + INTERVAL * 1.5)
+        );
+    }
+
+    #[test]
+    fn a_quiet_tick_leaves_the_timer_alone() {
+        assert_eq!(ticking().finish(NOW, FIRED_FOR), None);
+    }
+
+    #[test]
+    fn outside_a_tick_nothing_is_kept() {
+        let mut requests = ticking();
+        requests.finish(NOW, FIRED_FOR);
+        assert!(!requests.keep(NOW));
+        assert_eq!(requests.wanted, None);
     }
 }
