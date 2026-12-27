@@ -730,7 +730,15 @@ impl Shared {
             view.set_veiled(false);
         }
         if let Some(page) = self.native_keyboard.take() {
-            view.take_keyboard(page);
+            match self.host().filter(|_| page) {
+                // CEF knows which view inside its own takes the keys. The
+                // one we hold is only the wrapper around it.
+                Some(host) => {
+                    use cef::ImplBrowserHost as _;
+                    host.set_focus(1);
+                }
+                None => view.take_keyboard(page),
+            }
         }
     }
 

@@ -82,21 +82,27 @@ static ORIGINAL_KEY_EQUIVALENT: std::sync::OnceLock<
     unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
 > = std::sync::OnceLock::new();
 
+/// `NSEventModifierFlagCommand`.
+const COMMAND: usize = 1 << 20;
+
 /// `NSEventModifierFlagControl | NSEventModifierFlagCommand`.
-const SHORTCUT_MODIFIERS: usize = 1 << 18 | 1 << 20;
+const SHORTCUT_MODIFIERS: usize = 1 << 18 | COMMAND;
 
 /// gpui's view is asked about a key before the view that has the keyboard
 /// gets it: with a page there, it says no to any key that is no shortcut,
 /// and AppKit goes on to give the page its key down.
+///
+/// A key with Command that gpui has no use for is offered to the page, for a
+/// site's own Cmd-K. gpui's view does not ask the views in it, as a view
+/// normally would, and AppKit sends no key down for one of these.
 extern "C-unwind" fn key_equivalent(this: *mut AnyObject, sel: Sel, event: *mut AnyObject) -> Bool {
     // SAFETY: AppKit calls this on the main thread with gpui's view and a
     // live event; the first responder is asked what it is before it is
     // treated as a view.
     unsafe {
-        let plain = event.as_ref().is_some_and(|event| {
-            let flags: usize = msg_send![event, modifierFlags];
-            flags & SHORTCUT_MODIFIERS == 0
-        });
+        let flags: Option<usize> = event.as_ref().map(|event| msg_send![event, modifierFlags]);
+        let plain = flags.is_some_and(|flags| flags & SHORTCUT_MODIFIERS == 0);
+        let command = flags.is_some_and(|flags| flags & COMMAND != 0);
         let in_a_page = || -> Option<bool> {
             let window: *mut AnyObject = msg_send![this.as_ref()?, window];
             let responder: *mut AnyObject = msg_send![window.as_ref()?, firstResponder];
@@ -114,10 +120,18 @@ extern "C-unwind" fn key_equivalent(this: *mut AnyObject, sel: Sel, event: *mut 
         if plain && in_a_page() == Some(true) {
             return Bool::NO;
         }
-        match ORIGINAL_KEY_EQUIVALENT.get() {
+        let taken = match ORIGINAL_KEY_EQUIVALENT.get() {
             Some(original) => original(this, sel, event),
             None => Bool::NO,
+        };
+        // Asked again: a shortcut may have moved the keyboard or closed the
+        // page.
+        if taken.as_bool() || !command || in_a_page() != Some(true) {
+            return taken;
         }
+        let window: *mut AnyObject = msg_send![&*this, window];
+        let page: *mut AnyObject = msg_send![window, firstResponder];
+        msg_send![page, performKeyEquivalent: event]
     }
 }
 
@@ -767,7 +781,10 @@ impl NativeView {
     }
 
     /// Whether the page has the keyboard: AppKit's first responder is the
-    /// page's view or one inside it, which is where Chromium takes keys.
+    /// page's view or one inside it, which is where Chromium takes keys. One
+    /// that takes no keys, as CEF's wrapper around Chromium's view is, does
+    /// not count: keys sent there reach nobody, so they are for gpui to pass
+    /// on.
     pub(crate) fn has_keyboard(&self) -> bool {
         let view = self.page();
         // SAFETY: as above. The first responder is asked what it is before
@@ -788,11 +805,15 @@ impl NativeView {
                 return false;
             }
             let inside: Bool = msg_send![responder, isDescendantOf: self.page];
-            inside.as_bool()
+            let takes_keys: Bool = msg_send![responder, acceptsFirstResponder];
+            inside.as_bool() && takes_keys.as_bool()
         }
     }
 
-    /// Gives the keyboard to the page (`true`) or back to gpui's view.
+    /// Gives the keyboard to the page (`true`) or back to gpui's view. Only a
+    /// WebKit page can be given it this way: CEF's view is a plain wrapper,
+    /// which AppKit makes first responder without complaint and which then
+    /// drops every key (see `Shared::apply_native`).
     pub(crate) fn take_keyboard(&self, page: bool) {
         let view = self.page();
         // SAFETY: as above.
